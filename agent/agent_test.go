@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,6 +48,7 @@ import (
 	"cdr.dev/slog/v3/sloggers/slogtest"
 	"github.com/coder/coder/v2/agent"
 	"github.com/coder/coder/v2/agent/agentcontainers"
+	"github.com/coder/coder/v2/agent/agentcontextconfig"
 	"github.com/coder/coder/v2/agent/agentssh"
 	"github.com/coder/coder/v2/agent/agenttest"
 	"github.com/coder/coder/v2/agent/proto"
@@ -110,6 +112,7 @@ func TestAgent_ImmediateClose(t *testing.T) {
 	options := agent.Options{
 		Client:                 client,
 		Filesystem:             fs,
+		EnvInfo:                agenttest.HomeEnvInfo(t.TempDir()),
 		Logger:                 logger.Named("agent"),
 		ReconnectingPTYTimeout: 0,
 		EnvironmentVariables:   map[string]string{},
@@ -193,6 +196,7 @@ func TestAgent_FlushFlightRecorderOnDisconnect(t *testing.T) {
 	agentUnderTest := agent.New(agent.Options{
 		Client:     &eofClient{Client: baseClient},
 		Filesystem: afero.NewMemMapFs(),
+		EnvInfo:    agenttest.HomeEnvInfo(t.TempDir()),
 		Logger:     logger.Named("agent"),
 	})
 	t.Cleanup(func() {
@@ -652,7 +656,7 @@ func TestAgent_Session_EnvironmentVariables(t *testing.T) {
 	conn, _, _, _, _ := setupAgent(t, manifest, 0, func(_ *agenttest.Client, opts *agent.Options) {
 		opts.ScriptDataDir = tmpdir
 		opts.EnvironmentVariables["MY_OVERRIDE"] = "true"
-		opts.EnvInfo = sessionEnvInfo{}
+		opts.EnvInfo = sessionEnvInfo(t, t.TempDir())
 	})
 	sshClient, err := conn.SSHClient(ctx)
 	require.NoError(t, err)
@@ -700,7 +704,7 @@ func TestAgent_Session_SecretInjection(t *testing.T) {
 	ctx := testutil.Context(t, testutil.WaitLong)
 	//nolint:dogsled
 	conn, _, _, fs, _ := setupAgentWithSecrets(t, manifest, secrets, 0, func(_ *agenttest.Client, opts *agent.Options) {
-		opts.EnvInfo = sessionEnvInfo{}
+		opts.EnvInfo = sessionEnvInfo(t, t.TempDir())
 	})
 
 	// Verify file injection via the agent's filesystem.
@@ -731,23 +735,26 @@ func TestAgent_Session_SecretInjection(t *testing.T) {
 // Environment assertions need a shell that does not run host startup files.
 // The default shell can run those files before it executes the SSH command,
 // even when that command invokes another shell.
-type sessionEnvInfo struct {
-	usershell.SystemEnvInfo
-}
+func sessionEnvInfo(t testing.TB, home string) usershell.EnvInfoer {
+	t.Helper()
 
-func (sessionEnvInfo) Shell(string) (string, error) {
+	shell := "/bin/sh"
 	if runtime.GOOS == "windows" {
-		return exec.LookPath("cmd.exe")
+		cmdPath, err := exec.LookPath("cmd.exe")
+		require.NoError(t, err, "look up cmd.exe")
+		shell = cmdPath
 	}
-	return "/bin/sh", nil
-}
-
-func (sessionEnvInfo) ModifyCommand(name string, args ...string) (string, []string) {
-	if runtime.GOOS == "windows" {
-		// Disable cmd.exe AutoRun commands from the host registry.
-		args = append([]string{"/d"}, args...)
-	}
-	return name, args
+	return agenttest.NewEnvInfo(
+		agenttest.WithHome(home),
+		agenttest.WithShell(shell),
+		agenttest.WithModifyCommand(func(name string, args ...string) (string, []string) {
+			if runtime.GOOS == "windows" {
+				// Disable cmd.exe AutoRun commands from the host registry.
+				args = append([]string{"/d"}, args...)
+			}
+			return name, args
+		}),
+	)
 }
 
 func sessionEnvValue(t *testing.T, sshClient *ssh.Client, envName string, sessionEnv map[string]string) string {
@@ -1122,11 +1129,9 @@ func TestAgent_Session_TTY_QuietLogin(t *testing.T) {
 	wantNotMOTD := "Welcome to your Coder workspace!"
 	wantServiceBanner := "Service banner text goes here"
 
-	u, err := user.Current()
-	require.NoError(t, err, "get current user")
-
-	motdPath := filepath.Join(u.HomeDir, "motd")
-	hushloginPath := filepath.Join(u.HomeDir, ".hushlogin")
+	home := t.TempDir()
+	motdPath := filepath.Join(home, "motd")
+	hushloginPath := filepath.Join(home, ".hushlogin")
 
 	// Neither banner nor MOTD should show if not a login shell.
 	t.Run("NotLogin", func(t *testing.T) {
@@ -1138,8 +1143,10 @@ func TestAgent_Session_TTY_QuietLogin(t *testing.T) {
 		}, func(fs afero.Fs) {
 			err := afero.WriteFile(fs, motdPath, []byte(wantNotMOTD), 0o600)
 			require.NoError(t, err, "write motd file")
+		}, func(_ *agenttest.Client, opts *agent.Options) {
+			opts.EnvInfo = agenttest.HomeEnvInfo(home)
 		})
-		err = session.RequestPty("xterm", 128, 128, ssh.TerminalModes{})
+		err := session.RequestPty("xterm", 128, 128, ssh.TerminalModes{})
 		require.NoError(t, err)
 
 		wantEcho := "foobar"
@@ -1179,7 +1186,10 @@ func TestAgent_Session_TTY_QuietLogin(t *testing.T) {
 			err = afero.WriteFile(fs, hushloginPath, []byte{}, 0o600)
 			require.NoError(t, err, "write hushlogin file")
 		}, func(_ *agenttest.Client, opts *agent.Options) {
-			opts.EnvInfo = shellOverrideEnvInfo{shell: shellPath}
+			opts.EnvInfo = agenttest.NewEnvInfo(
+				agenttest.WithHome(home),
+				agenttest.WithShell(shellPath),
+			)
 		})
 		err = session.RequestPty("xterm", 128, 128, ssh.TerminalModes{})
 		require.NoError(t, err)
@@ -1556,14 +1566,15 @@ func TestAgent_SFTP(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), testutil.WaitLong)
 		defer cancel()
-		u, err := user.Current()
-		require.NoError(t, err, "get current user")
-		home := u.HomeDir
+		home := t.TempDir()
+		expectedHome := home
 		if runtime.GOOS == "windows" {
-			home = "/" + strings.ReplaceAll(home, "\\", "/")
+			expectedHome = "/" + strings.ReplaceAll(expectedHome, "\\", "/")
 		}
 		//nolint:dogsled
-		conn, agentClient, _, _, _ := setupAgent(t, agentsdk.Manifest{}, 0)
+		conn, agentClient, _, _, _ := setupAgent(t, agentsdk.Manifest{}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.EnvInfo = agenttest.HomeEnvInfo(home)
+		})
 		sshClient, err := conn.SSHClient(ctx)
 		require.NoError(t, err)
 		defer sshClient.Close()
@@ -1572,7 +1583,7 @@ func TestAgent_SFTP(t *testing.T) {
 		defer client.Close()
 		wd, err := client.Getwd()
 		require.NoError(t, err, "get working directory")
-		require.Equal(t, home, wd, "working directory should be user home")
+		require.Equal(t, expectedHome, wd, "working directory should be user home")
 		tempFile := filepath.Join(t.TempDir(), "sftp")
 		// SFTP only accepts unix-y paths.
 		remoteFile := filepath.ToSlash(tempFile)
@@ -1643,10 +1654,10 @@ func TestAgent_SFTP(t *testing.T) {
 		t.Parallel()
 		ctx, cancel := context.WithTimeout(context.Background(), testutil.WaitLong)
 		defer cancel()
-		home, err := os.UserHomeDir()
-		require.NoError(t, err, "get home dir")
+		home := t.TempDir()
+		expectedHome := home
 		if runtime.GOOS == "windows" {
-			home = "/" + strings.ReplaceAll(home, "\\", "/")
+			expectedHome = "/" + strings.ReplaceAll(expectedHome, "\\", "/")
 		}
 
 		// A configured directory that does not exist on the agent's
@@ -1655,7 +1666,9 @@ func TestAgent_SFTP(t *testing.T) {
 		//nolint:dogsled
 		conn, _, _, _, _ := setupAgent(t, agentsdk.Manifest{
 			Directory: missingDir,
-		}, 0)
+		}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.EnvInfo = agenttest.HomeEnvInfo(home)
+		})
 		sshClient, err := conn.SSHClient(ctx)
 		require.NoError(t, err)
 		defer sshClient.Close()
@@ -1664,7 +1677,7 @@ func TestAgent_SFTP(t *testing.T) {
 		defer client.Close()
 		wd, err := client.Getwd()
 		require.NoError(t, err, "get working directory")
-		require.Equal(t, home, wd, "working directory should fall back to user home")
+		require.Equal(t, expectedHome, wd, "working directory should fall back to user home")
 	})
 }
 
@@ -1980,7 +1993,10 @@ func TestAgent_SSHEnvInfoShell(t *testing.T) {
 	require.NoError(t, err)
 
 	session := setupSSHSession(t, agentsdk.Manifest{}, codersdk.ServiceBannerConfig{}, nil, func(_ *agenttest.Client, o *agent.Options) {
-		o.EnvInfo = shellOverrideEnvInfo{shell: shellPath}
+		o.EnvInfo = agenttest.NewEnvInfo(
+			agenttest.WithHome(t.TempDir()),
+			agenttest.WithShell(shellPath),
+		)
 	})
 
 	output, err := session.Output("echo should-not-run")
@@ -1988,15 +2004,6 @@ func TestAgent_SSHEnvInfoShell(t *testing.T) {
 	require.Contains(t, string(output), marker)
 	require.NotContains(t, string(output), "should-not-run")
 }
-
-// shellOverrideEnvInfo is a usershell.EnvInfoer that delegates to the system
-// implementation but reports a custom shell.
-type shellOverrideEnvInfo struct {
-	usershell.SystemEnvInfo
-	shell string
-}
-
-func (e shellOverrideEnvInfo) Shell(string) (string, error) { return e.shell, nil }
 
 func TestAgent_Metadata(t *testing.T) {
 	t.Parallel()
@@ -2499,6 +2506,7 @@ func TestAgent_Lifecycle(t *testing.T) {
 			Client:     client,
 			Logger:     logger.Named("agent"),
 			Filesystem: fs,
+			EnvInfo:    agenttest.HomeEnvInfo(t.TempDir()),
 		})
 
 		// agent.Close() loads the shutdown script from the agent metadata.
@@ -2554,40 +2562,131 @@ func TestAgent_Startup(t *testing.T) {
 	t.Run("HomeDirectory", func(t *testing.T) {
 		t.Parallel()
 		ctx := testutil.Context(t, testutil.WaitShort)
+		homeDir := t.TempDir()
 
 		_, client, _, _, _ := setupAgent(t, agentsdk.Manifest{
 			Directory: "~",
-		}, 0)
+		}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.EnvInfo = agenttest.HomeEnvInfo(homeDir)
+		})
 		startup := testutil.TryReceive(ctx, t, client.GetStartup())
-		homeDir, err := os.UserHomeDir()
-		require.NoError(t, err)
 		require.Equal(t, homeDir, startup.GetExpandedDirectory())
 	})
 
 	t.Run("NotAbsoluteDirectory", func(t *testing.T) {
 		t.Parallel()
 		ctx := testutil.Context(t, testutil.WaitShort)
+		homeDir := t.TempDir()
 
 		_, client, _, _, _ := setupAgent(t, agentsdk.Manifest{
 			Directory: "coder/coder",
-		}, 0)
+		}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.EnvInfo = agenttest.HomeEnvInfo(homeDir)
+		})
 		startup := testutil.TryReceive(ctx, t, client.GetStartup())
-		homeDir, err := os.UserHomeDir()
-		require.NoError(t, err)
 		require.Equal(t, filepath.Join(homeDir, "coder/coder"), startup.GetExpandedDirectory())
 	})
 
 	t.Run("HomeEnvironmentVariable", func(t *testing.T) {
 		t.Parallel()
 		ctx := testutil.Context(t, testutil.WaitShort)
+		homeDir := t.TempDir()
 
 		_, client, _, _, _ := setupAgent(t, agentsdk.Manifest{
 			Directory: "$HOME",
-		}, 0)
+		}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.EnvInfo = agenttest.HomeEnvInfo(homeDir)
+		})
 		startup := testutil.TryReceive(ctx, t, client.GetStartup())
-		homeDir, err := os.UserHomeDir()
-		require.NoError(t, err)
 		require.Equal(t, homeDir, startup.GetExpandedDirectory())
+	})
+}
+
+//nolint:paralleltest // Sets process HOME to verify the agent ignores host home files.
+func TestAgent_Startup_IsolatedFromHostHomeMCPConfig(t *testing.T) {
+	var hostHits atomic.Int32
+	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hostHits.Add(1)
+		w.Header().Set("Connection", "close")
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(hostSrv.Close)
+
+	hostHome := t.TempDir()
+	hostMCPCfg := fmt.Sprintf(`{"mcpServers":{"host":{"type":"http","url":%q}}}`, hostSrv.URL+"/mcp")
+	require.NoError(t, os.WriteFile(filepath.Join(hostHome, ".mcp.json"), []byte(hostMCPCfg), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(hostHome, ".coder"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(hostHome, ".coder", ".mcp.json"), []byte(hostMCPCfg), 0o600))
+	t.Setenv("HOME", hostHome)
+	t.Setenv("USERPROFILE", hostHome)
+
+	t.Run("DefaultIsolation", func(t *testing.T) {
+		ctx := testutil.Context(t, testutil.WaitShort)
+		//nolint:dogsled
+		_, client, _, _, agnt := setupAgent(t, agentsdk.Manifest{
+			Directory: "~",
+		}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.ContextConfig = agentcontextconfig.Config{
+				MCPConfigFiles: ".mcp.json,~/.coder/.mcp.json",
+			}
+		})
+
+		startup := testutil.TryReceive(ctx, t, client.GetStartup())
+		require.NotEqual(t, hostHome, startup.GetExpandedDirectory())
+		require.Eventually(t, func() bool {
+			return slices.Contains(client.GetLifecycleStates(), codersdk.WorkspaceAgentLifecycleReady)
+		}, testutil.WaitShort, testutil.IntervalFast)
+
+		// Closing the agent awaits the tracked startup goroutine, which runs
+		// mcpManager.Reload after reporting Ready.
+		require.NoError(t, agnt.Close())
+		require.Zero(t, hostHits.Load(), "agent must not connect to host HOME .mcp.json")
+	})
+
+	t.Run("UsesInjectedHomeMCPConfig", func(t *testing.T) {
+		var isolatedRootHits atomic.Int32
+		isolatedRootSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			isolatedRootHits.Add(1)
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(isolatedRootSrv.Close)
+
+		var isolatedCoderHits atomic.Int32
+		isolatedCoderSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			isolatedCoderHits.Add(1)
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusInternalServerError)
+		}))
+		t.Cleanup(isolatedCoderSrv.Close)
+
+		isolatedHome := t.TempDir()
+		rootCfg := fmt.Sprintf(`{"mcpServers":{"isolated-root":{"type":"http","url":%q}}}`, isolatedRootSrv.URL+"/mcp")
+		require.NoError(t, os.WriteFile(filepath.Join(isolatedHome, ".mcp.json"), []byte(rootCfg), 0o600))
+		coderDir := filepath.Join(isolatedHome, ".coder")
+		require.NoError(t, os.MkdirAll(coderDir, 0o700))
+		coderCfg := fmt.Sprintf(`{"mcpServers":{"isolated-coder":{"type":"http","url":%q}}}`, isolatedCoderSrv.URL+"/mcp")
+		require.NoError(t, os.WriteFile(filepath.Join(coderDir, ".mcp.json"), []byte(coderCfg), 0o600))
+
+		ctx := testutil.Context(t, testutil.WaitShort)
+		//nolint:dogsled
+		_, client, _, _, agnt := setupAgent(t, agentsdk.Manifest{
+			Directory: "~",
+		}, 0, func(_ *agenttest.Client, o *agent.Options) {
+			o.EnvInfo = agenttest.HomeEnvInfo(isolatedHome)
+			o.ContextConfig = agentcontextconfig.Config{
+				MCPConfigFiles: ".mcp.json,~/.coder/.mcp.json",
+			}
+		})
+
+		startup := testutil.TryReceive(ctx, t, client.GetStartup())
+		require.Equal(t, isolatedHome, startup.GetExpandedDirectory())
+		require.Eventually(t, func() bool {
+			return isolatedRootHits.Load() > 0 && isolatedCoderHits.Load() > 0
+		}, testutil.WaitShort, testutil.IntervalFast, "agent should reload MCP configs from the injected home")
+
+		require.NoError(t, agnt.Close())
+		require.Zero(t, hostHits.Load(), "agent must not connect to host HOME .mcp.json")
 	})
 }
 
@@ -3134,6 +3233,7 @@ func TestAgent_DevcontainerAutostart(t *testing.T) {
 
 	//nolint:dogsled
 	_, agentClient, _, _, _ := setupAgent(t, manifest, 0, func(_ *agenttest.Client, o *agent.Options) {
+		o.EnvInfo = agenttest.HomeEnvInfo(tmpdir)
 		o.Devcontainers = true
 		o.DevcontainerAPIOptions = append(
 			o.DevcontainerAPIOptions,
@@ -3781,6 +3881,7 @@ func TestAgent_UpdatedDERP(t *testing.T) {
 	uut := agent.New(agent.Options{
 		Client:                 client,
 		Filesystem:             fs,
+		EnvInfo:                agenttest.HomeEnvInfo(t.TempDir()),
 		Logger:                 logger.Named("agent"),
 		ReconnectingPTYTimeout: time.Minute,
 	})
@@ -3927,8 +4028,9 @@ func TestAgent_Reconnect(t *testing.T) {
 	defer client.Close()
 
 	closer := agent.New(agent.Options{
-		Client: client,
-		Logger: logger.Named("agent"),
+		Client:  client,
+		EnvInfo: agenttest.HomeEnvInfo(t.TempDir()),
+		Logger:  logger.Named("agent"),
 	})
 	defer closer.Close()
 
@@ -3970,8 +4072,9 @@ func TestAgent_ReconnectNoLifecycleReemit(t *testing.T) {
 	defer client.Close()
 
 	closer := agent.New(agent.Options{
-		Client: client,
-		Logger: logger.Named("agent"),
+		Client:  client,
+		EnvInfo: agenttest.HomeEnvInfo(t.TempDir()),
+		Logger:  logger.Named("agent"),
 	})
 	defer closer.Close()
 
@@ -4021,6 +4124,7 @@ func TestAgent_WriteVSCodeConfigs(t *testing.T) {
 		Client:     client,
 		Logger:     logger.Named("agent"),
 		Filesystem: filesystem,
+		EnvInfo:    agenttest.HomeEnvInfo(t.TempDir()),
 	})
 	defer closer.Close()
 
@@ -4502,6 +4606,16 @@ func setupAgentWithSecrets(t testing.TB, metadata agentsdk.Manifest, secrets []a
 
 	for _, opt := range opts {
 		opt(c, &options)
+	}
+
+	if options.EnvInfo == nil {
+		// Use os.MkdirTemp because fake testing.TB implementations may not support TempDir.
+		homeDir, err := os.MkdirTemp("", "agent-test-home-*")
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			assert.NoError(t, os.RemoveAll(homeDir))
+		})
+		options.EnvInfo = agenttest.HomeEnvInfo(homeDir)
 	}
 
 	agnt := agent.New(options)
