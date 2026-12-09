@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/coder/coder/v2/agent/usershell"
 	"github.com/coder/coder/v2/coderd/httpapi"
 	"github.com/coder/coder/v2/codersdk"
 	"github.com/coder/coder/v2/codersdk/workspacesdk"
@@ -122,23 +123,49 @@ func ClearEnvVars() {
 type API struct {
 	workingDir func() string
 	cfg        Config
+	envInfo    usershell.EnvInfoer
+}
+
+// Option configures an API.
+type Option func(*API)
+
+// WithEnvInfo overrides how home directories are resolved when expanding ~
+// paths in context configuration. Nil leaves the default usershell.SystemEnvInfo.
+func WithEnvInfo(envInfo usershell.EnvInfoer) Option {
+	return func(api *API) {
+		if envInfo != nil {
+			api.envInfo = envInfo
+		}
+	}
 }
 
 // NewAPI creates a context configuration API. The working
 // directory closure is evaluated lazily per request.
-func NewAPI(workingDir func() string, cfg Config) *API {
+func NewAPI(workingDir func() string, cfg Config, opts ...Option) *API {
 	if workingDir == nil {
 		workingDir = func() string { return "" }
 	}
-	return &API{workingDir: workingDir, cfg: cfg.applyDefaults()}
+	api := &API{
+		workingDir: workingDir,
+		cfg:        cfg.applyDefaults(),
+		envInfo:    usershell.SystemEnvInfo{},
+	}
+	for _, opt := range opts {
+		opt(api)
+	}
+	return api
 }
 
 // Resolve reads instruction files, discovers skills, and
 // resolves MCP config file paths for the given config and
 // working directory.
 func Resolve(workingDir string, cfg Config) (workspacesdk.ContextConfigResponse, []string) {
-	resolvedInstructionsDirs := ResolvePaths(cfg.InstructionsDirs, workingDir)
-	resolvedSkillsDirs := ResolvePaths(cfg.SkillsDirs, workingDir)
+	return resolveWithEnvInfo(usershell.SystemEnvInfo{}, workingDir, cfg)
+}
+
+func resolveWithEnvInfo(envInfo usershell.EnvInfoer, workingDir string, cfg Config) (workspacesdk.ContextConfigResponse, []string) {
+	resolvedInstructionsDirs := ResolvePathsWithEnvInfo(envInfo, cfg.InstructionsDirs, workingDir)
+	resolvedSkillsDirs := ResolvePathsWithEnvInfo(envInfo, cfg.SkillsDirs, workingDir)
 
 	// Read instruction files from each configured directory.
 	parts := readInstructionFiles(resolvedInstructionsDirs, cfg.InstructionsFile)
@@ -168,7 +195,7 @@ func Resolve(workingDir string, cfg Config) (workspacesdk.ContextConfigResponse,
 
 	return workspacesdk.ContextConfigResponse{
 		Parts: parts,
-	}, ResolvePaths(cfg.MCPConfigFiles, workingDir)
+	}, ResolvePathsWithEnvInfo(envInfo, cfg.MCPConfigFiles, workingDir)
 }
 
 // ContextPartsFromDir reads instruction files and discovers skills
@@ -201,7 +228,7 @@ func ContextPartsFromDir(dir string) []codersdk.ChatMessagePart {
 // MCPConfigFiles returns the resolved MCP configuration file
 // paths for the agent's MCP manager.
 func (api *API) MCPConfigFiles() []string {
-	_, mcpFiles := Resolve(api.workingDir(), api.cfg)
+	_, mcpFiles := resolveWithEnvInfo(api.envInfo, api.workingDir(), api.cfg)
 	return mcpFiles
 }
 
@@ -214,7 +241,7 @@ func (api *API) Routes() http.Handler {
 }
 
 func (api *API) handleGet(rw http.ResponseWriter, r *http.Request) {
-	response, _ := Resolve(api.workingDir(), api.cfg)
+	response, _ := resolveWithEnvInfo(api.envInfo, api.workingDir(), api.cfg)
 	httpapi.Write(r.Context(), rw, http.StatusOK, response)
 }
 

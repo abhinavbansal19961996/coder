@@ -6,9 +6,21 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/xerrors"
 
 	"github.com/coder/coder/v2/agent/agentcontextconfig"
+	"github.com/coder/coder/v2/agent/usershell"
 )
+
+type fixedHomeEnvInfo struct {
+	usershell.SystemEnvInfo
+	home string
+	err  error
+}
+
+func (e fixedHomeEnvInfo) HomeDir() (string, error) {
+	return e.home, e.err
+}
 
 // platformAbsPath constructs an absolute path that is valid
 // on the current platform. On Windows paths must include a
@@ -76,14 +88,37 @@ func TestResolvePath(t *testing.T) { //nolint:tparallel // subtests using t.Sete
 	})
 }
 
-func TestResolvePath_HomeUnset(t *testing.T) {
-	// Cannot be parallel — modifies HOME env var.
-	t.Setenv("HOME", "")
-	// Also clear USERPROFILE for Windows compatibility.
-	t.Setenv("USERPROFILE", "")
+func TestResolvePathsWithEnvInfo_HomeUnavailable(t *testing.T) {
+	t.Parallel()
+	base := platformAbsPath("base")
 
-	require.Equal(t, "", agentcontextconfig.ResolvePath("~", platformAbsPath("base")))
-	require.Equal(t, "", agentcontextconfig.ResolvePath("~/docs", platformAbsPath("base")))
+	for _, tc := range []struct {
+		name string
+		ei   usershell.EnvInfoer
+	}{
+		{name: "Error", ei: fixedHomeEnvInfo{err: xerrors.New("no home")}},
+		{name: "Empty", ei: fixedHomeEnvInfo{home: ""}},
+		{name: "Relative", ei: fixedHomeEnvInfo{home: "relative/home"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require.Empty(t, agentcontextconfig.ResolvePathsWithEnvInfo(tc.ei, "~,~/docs", base))
+		})
+	}
+}
+
+func TestResolvePathsWithEnvInfo(t *testing.T) {
+	t.Parallel()
+
+	injectedHome := platformAbsPath("injected", "home")
+	ei := fixedHomeEnvInfo{home: injectedHome}
+	base := platformAbsPath("work")
+
+	require.Equal(t, []string{
+		injectedHome,
+		filepath.Join(injectedHome, ".coder"),
+		filepath.Join(base, "rel"),
+	}, agentcontextconfig.ResolvePathsWithEnvInfo(ei, "~,~/.coder,rel", base))
 }
 
 func TestResolvePaths(t *testing.T) { //nolint:tparallel // subtests using t.Setenv cannot be parallel

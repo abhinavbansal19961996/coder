@@ -1,6 +1,9 @@
 package agentcontextconfig_test
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +13,7 @@ import (
 
 	"github.com/coder/coder/v2/agent/agentcontextconfig"
 	"github.com/coder/coder/v2/codersdk"
+	"github.com/coder/coder/v2/codersdk/workspacesdk"
 )
 
 // filterParts returns only the parts matching the given type.
@@ -575,4 +579,46 @@ func TestResolve_ConfigOverridesEnv(t *testing.T) {
 	ctxFiles := filterParts(result.Parts, codersdk.ChatMessagePartTypeContextFile)
 	require.Len(t, ctxFiles, 1)
 	require.Equal(t, "from config", ctxFiles[0].ContextFileContent)
+}
+
+func TestNewAPI_WithEnvInfo(t *testing.T) {
+	t.Parallel()
+
+	injectedHome := t.TempDir()
+	workDir := t.TempDir()
+
+	coderDir := filepath.Join(injectedHome, ".coder")
+	require.NoError(t, os.MkdirAll(coderDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(coderDir, "AGENTS.md"), []byte("injected home instructions"), 0o600))
+	writeSkillMetaFileInRoot(t, filepath.Join(coderDir, "skills"), "injected-skill", "from injected home")
+
+	api := agentcontextconfig.NewAPI(
+		func() string { return workDir },
+		agentcontextconfig.Config{
+			InstructionsDirs: "~/.coder",
+			SkillsDirs:       "~/.coder/skills",
+			MCPConfigFiles:   "~/.coder/.mcp.json",
+		},
+		agentcontextconfig.WithEnvInfo(fixedHomeEnvInfo{home: injectedHome}),
+	)
+
+	require.Equal(t, []string{filepath.Join(coderDir, ".mcp.json")}, api.MCPConfigFiles())
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rec := httptest.NewRecorder()
+	api.Routes().ServeHTTP(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp workspacesdk.ContextConfigResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+
+	ctxFiles := filterParts(resp.Parts, codersdk.ChatMessagePartTypeContextFile)
+	require.Len(t, ctxFiles, 1)
+	require.Equal(t, filepath.Join(coderDir, "AGENTS.md"), ctxFiles[0].ContextFilePath)
+	require.Equal(t, "injected home instructions", ctxFiles[0].ContextFileContent)
+
+	skillParts := filterParts(resp.Parts, codersdk.ChatMessagePartTypeSkill)
+	require.Len(t, skillParts, 1)
+	require.Equal(t, "injected-skill", skillParts[0].SkillName)
+	require.Equal(t, filepath.Join(coderDir, "skills", "injected-skill"), skillParts[0].SkillDir)
 }

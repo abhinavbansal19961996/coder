@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -374,7 +375,7 @@ func (a *agent) TailnetConn() *tailnet.Conn {
 // entries. This preserves the "set it on the template" workflow
 // while the user-facing CLI for source CRUD ships in a
 // follow-up.
-func initialContextSources(cfg agentcontextconfig.Config, workingDir func() string) []agentcontext.Source {
+func initialContextSources(envInfo usershell.EnvInfoer, cfg agentcontextconfig.Config, workingDir func() string) []agentcontext.Source {
 	base := ""
 	if workingDir != nil {
 		base = workingDir()
@@ -392,13 +393,13 @@ func initialContextSources(cfg agentcontextconfig.Config, workingDir func() stri
 		seen[path] = struct{}{}
 		sources = append(sources, agentcontext.Source{Path: path})
 	}
-	for _, p := range agentcontextconfig.ResolvePaths(cfg.InstructionsDirs, base) {
+	for _, p := range agentcontextconfig.ResolvePathsWithEnvInfo(envInfo, cfg.InstructionsDirs, base) {
 		add(p)
 	}
-	for _, p := range agentcontextconfig.ResolvePaths(cfg.SkillsDirs, base) {
+	for _, p := range agentcontextconfig.ResolvePathsWithEnvInfo(envInfo, cfg.SkillsDirs, base) {
 		add(p)
 	}
-	for _, p := range agentcontextconfig.ResolvePaths(cfg.MCPConfigFiles, base) {
+	for _, p := range agentcontextconfig.ResolvePathsWithEnvInfo(envInfo, cfg.MCPConfigFiles, base) {
 		add(p)
 	}
 	return sources
@@ -470,7 +471,7 @@ func (a *agent) init() {
 	a.mcpManager = agentmcp.NewManager(a.gracefulCtx, a.logger.Named("mcp"), a.execer, a.filesystem, a.envInfo, a.updateCommandEnv, workingDirFn)
 	a.acpManager = agentacp.NewManager(a.gracefulCtx, agentacp.Options{Logger: a.logger.Named("acp"), Clock: a.clock, Execer: a.execer, Filesystem: a.filesystem, EnvInfo: a.envInfo, UpdateEnv: a.updateCommandEnv, WorkingDir: workingDirFn})
 	a.acpAPI = agentacp.NewAPI(a.acpManager)
-	a.contextConfigAPI = agentcontextconfig.NewAPI(workingDirFn, a.contextConfig)
+	a.contextConfigAPI = agentcontextconfig.NewAPI(workingDirFn, a.contextConfig, agentcontextconfig.WithEnvInfo(a.envInfo))
 	a.mcpAPI = agentmcp.NewAPI(a.mcpManager)
 
 	// agentcontext.Manager is the new consolidated resolver,
@@ -481,8 +482,9 @@ func (a *agent) init() {
 	a.contextManager = agentcontext.NewManager(agentcontext.ManagerOptions{
 		Logger:         a.logger.Named("agentcontext"),
 		Clock:          a.clock,
+		EnvInfo:        a.envInfo,
 		WorkingDir:     workingDirFn,
-		InitialSources: initialContextSources(a.contextConfig, workingDirFn),
+		InitialSources: initialContextSources(a.envInfo, a.contextConfig, workingDirFn),
 		// The manager surfaces MCP servers and their tools as
 		// KindMCPServer resources by reading the shared MCP engine's
 		// catalog (a.mcpManager). That engine owns the single set of
@@ -1290,7 +1292,7 @@ func (a *agent) handleManifest(manifestOK *checkpoint) func(ctx context.Context,
 		// event. The Trigger result is handled by the Manager.Run
 		// loop, which respects gracefulCtx cancellation during
 		// shutdown.
-		a.contextManager.SeedSources(initialContextSources(a.contextConfig, func() string {
+		a.contextManager.SeedSources(initialContextSources(a.envInfo, a.contextConfig, func() string {
 			return manifest.Directory
 		}))
 		a.contextManager.Trigger()
@@ -2394,10 +2396,9 @@ lifecycleWaitLoop:
 	return nil
 }
 
-// expandPathToAbs converts a path to an absolute path. It primarily resolves
-// the home directory and any environment variables that may be set. The home
-// directory is resolved through the agent's EnvInfoer so the injected
-// environment is honored.
+// expandPathToAbs converts a path to an absolute path. It resolves the home
+// directory and environment variables through the agent's EnvInfoer so the
+// injected environment is honored.
 func (a *agent) expandPathToAbs(path string) (string, error) {
 	if path == "" {
 		return "", nil
@@ -2409,7 +2410,7 @@ func (a *agent) expandPathToAbs(path string) (string, error) {
 		}
 		path = filepath.Join(home, path[1:])
 	}
-	path = os.ExpandEnv(path)
+	path = os.Expand(path, lookupEnv(a.envInfo.Environ()))
 
 	if !filepath.IsAbs(path) {
 		home, err := a.envInfo.HomeDir()
@@ -2419,6 +2420,36 @@ func (a *agent) expandPathToAbs(path string) (string, error) {
 		path = filepath.Join(home, path)
 	}
 	return path, nil
+}
+
+// lookupEnv returns a variable-lookup function for os.Expand backed by a
+// "KEY=VALUE" slice. On Windows key comparison is case-insensitive. When a key
+// appears more than once, the last entry wins.
+func lookupEnv(environ []string) func(string) string {
+	eq := func(a, b string) bool { return a == b }
+	if runtime.GOOS == "windows" {
+		eq = strings.EqualFold
+	}
+	return lookupEnvFunc(environ, eq)
+}
+
+func lookupEnvFunc(environ []string, keyEqual func(a, b string) bool) func(string) string {
+	return func(key string) string {
+		if key == "" {
+			return ""
+		}
+		var val string
+		for _, entry := range environ {
+			k, v, ok := strings.Cut(entry, "=")
+			if !ok {
+				continue
+			}
+			if keyEqual(k, key) {
+				val = v
+			}
+		}
+		return val
+	}
 }
 
 // EnvAgentSubsystem is the environment variable used to denote the
