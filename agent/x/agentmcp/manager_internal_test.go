@@ -289,9 +289,14 @@ func TestConnectServer_StdioProcessSurvivesConnect(t *testing.T) {
 
 	ctx := testutil.Context(t, testutil.WaitLong)
 	m := &Manager{execer: agentexec.DefaultExecer, fs: afero.NewOsFs(), envInfo: &usershell.SystemEnvInfo{}}
-	client, err := m.connectServer(ctx, cfg)
+	client, closeTransport, err := m.connectServer(ctx, cfg)
 	require.NoError(t, err, "connectServer should succeed")
-	t.Cleanup(func() { _ = client.Close() })
+	t.Cleanup(func() {
+		_ = client.Close()
+		if closeTransport != nil {
+			closeTransport()
+		}
+	})
 
 	// At this point connectServer has returned and its internal
 	// connectCtx has been canceled. The subprocess must still be
@@ -340,22 +345,28 @@ func TestConnectServer_HTTPConnectsWhenStandaloneSSEHangs(t *testing.T) {
 	t.Cleanup(func() { _ = m.Close() })
 
 	type connectResult struct {
-		client *mcp.ClientSession
-		err    error
+		client         *mcp.ClientSession
+		closeTransport func()
+		err            error
 	}
 	done := make(chan connectResult, 1)
 	go func() {
-		client, err := m.connectServer(ctx, ServerConfig{
+		client, closeTransport, err := m.connectServer(ctx, ServerConfig{
 			Name:      "fake",
 			Transport: "http",
 			URL:       srv.URL,
 		})
-		done <- connectResult{client: client, err: err}
+		done <- connectResult{client: client, closeTransport: closeTransport, err: err}
 	}()
 
 	res := testutil.RequireReceive(ctx, t, done)
 	require.NoError(t, res.err)
-	t.Cleanup(func() { _ = res.client.Close() })
+	t.Cleanup(func() {
+		_ = res.client.Close()
+		if res.closeTransport != nil {
+			res.closeTransport()
+		}
+	})
 
 	result, err := res.client.ListTools(ctx, nil)
 	require.NoError(t, err)
@@ -404,7 +415,7 @@ func TestCreateTransport_StdioSetsWorkingDir(t *testing.T) {
 		func() string { return workDir })
 	t.Cleanup(func() { _ = m.Close() })
 
-	transport, err := m.createTransport(ctx, ServerConfig{
+	transport, _, err := m.createTransport(ctx, ServerConfig{
 		Name:      "fake",
 		Transport: "stdio",
 		Command:   "true",

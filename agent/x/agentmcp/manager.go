@@ -134,8 +134,17 @@ type Manager struct {
 }
 
 type serverEntry struct {
-	config ServerConfig
-	client *mcp.ClientSession
+	config         ServerConfig
+	client         *mcp.ClientSession
+	closeTransport func()
+}
+
+func (e *serverEntry) close() error {
+	err := e.client.Close()
+	if e.closeTransport != nil {
+		e.closeTransport()
+	}
+	return err
 }
 
 // NewManager creates a new MCP client manager. The ctx bounds
@@ -452,9 +461,8 @@ type serverDiff struct {
 }
 
 type connectedServer struct {
-	name   string
-	config ServerConfig
-	client *mcp.ClientSession
+	name  string
+	entry *serverEntry
 }
 
 // doReload reads MCP config files and performs a differential
@@ -488,10 +496,10 @@ func (m *Manager) doReload(ctx context.Context, mcpConfigFiles []string) error {
 	// entry's client before the swap may call a closed client.
 	// This is a narrow race that self-heals on the next request.
 	for _, entry := range diff.toClose {
-		_ = entry.client.Close()
+		_ = entry.close()
 	}
 	for _, entry := range replaced {
-		_ = entry.client.Close()
+		_ = entry.close()
 	}
 
 	// Rebuild the per-server catalog outside the lock to avoid
@@ -600,7 +608,7 @@ func (m *Manager) connectAll(ctx context.Context, toConnect []ServerConfig) []co
 	var eg errgroup.Group
 	for _, cfg := range toConnect {
 		eg.Go(func() error {
-			c, err := m.connectServer(ctx, cfg)
+			c, closeTransport, err := m.connectServer(ctx, cfg)
 			if err != nil {
 				logger.Warn(ctx, "skipping MCP server",
 					slog.F("server", cfg.Name),
@@ -611,7 +619,12 @@ func (m *Manager) connectAll(ctx context.Context, toConnect []ServerConfig) []co
 			}
 			mu.Lock()
 			connected = append(connected, connectedServer{
-				name: cfg.Name, config: cfg, client: c,
+				name: cfg.Name,
+				entry: &serverEntry{
+					config:         cfg,
+					client:         c,
+					closeTransport: closeTransport,
+				},
 			})
 			mu.Unlock()
 			return nil
@@ -632,14 +645,14 @@ func (m *Manager) installServers(
 	snap map[string]fileSnapshot,
 ) ([]*serverEntry, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if m.closed {
+		m.mu.Unlock()
 		for _, cs := range connected {
-			_ = cs.client.Close()
+			_ = cs.entry.close()
 		}
 		return nil, ErrManagerClosed
 	}
+	defer m.mu.Unlock()
 
 	newConnected := make(map[string]connectedServer, len(connected))
 	for _, cs := range connected {
@@ -657,10 +670,7 @@ func (m *Manager) installServers(
 			continue
 		}
 		if cs, ok := newConnected[wantCfg.Name]; ok {
-			newServers[wantCfg.Name] = &serverEntry{
-				config: cs.config,
-				client: cs.client,
-			}
+			newServers[wantCfg.Name] = cs.entry
 			if prev, existed := diff.prev[wantCfg.Name]; existed {
 				replaced = append(replaced, prev)
 			}
@@ -873,11 +883,17 @@ func (m *Manager) Close() error {
 	}
 
 	m.mu.Lock()
-	defer m.mu.Unlock()
+	servers := m.servers
+	m.servers = make(map[string]*serverEntry)
+	// Prevent an in-flight refreshCatalog from repopulating the
+	// catalog after Close clears it.
+	m.serverGen++
+	m.catalog = nil
+	m.mu.Unlock()
 
 	var errs []error
-	for _, entry := range m.servers {
-		if err := entry.client.Close(); err != nil {
+	for _, entry := range servers {
+		if err := entry.close(); err != nil {
 			// Subprocess kill signals are expected during shutdown.
 			// The stdio transport returns cmd.Wait() which surfaces
 			// "signal: killed" as an exec.ExitError.
@@ -887,26 +903,23 @@ func (m *Manager) Close() error {
 			}
 		}
 	}
-	m.servers = make(map[string]*serverEntry)
-	// Prevent an in-flight refreshCatalog from repopulating the
-	// catalog after Close clears it.
-	m.serverGen++
-	m.catalog = nil
 
 	// Cancel while holding the lock so waiters that observe
 	// m.ctx.Done also observe m.closed when checking closeErr.
+	m.mu.Lock()
 	m.cancel()
+	m.mu.Unlock()
 	return errors.Join(errs...)
 }
 
 // connectServer does not modify Manager state.
-func (m *Manager) connectServer(ctx context.Context, cfg ServerConfig) (*mcp.ClientSession, error) {
+func (m *Manager) connectServer(ctx context.Context, cfg ServerConfig) (*mcp.ClientSession, func(), error) {
 	// Use ctx for the transport so a stdio subprocess outlives the
 	// connect handshake. connectCtx bounds only Connect; closing the
 	// session or canceling ctx stops the subprocess.
-	tr, err := m.createTransport(ctx, cfg)
+	tr, closeTransport, err := m.createTransport(ctx, cfg)
 	if err != nil {
-		return nil, xerrors.Errorf("create transport for %q: %w", cfg.Name, err)
+		return nil, nil, xerrors.Errorf("create transport for %q: %w", cfg.Name, err)
 	}
 
 	c := mcp.NewClient(&mcp.Implementation{
@@ -919,38 +932,43 @@ func (m *Manager) connectServer(ctx context.Context, cfg ServerConfig) (*mcp.Cli
 
 	session, err := c.Connect(connectCtx, tr, nil)
 	if err != nil {
-		return nil, xerrors.Errorf("connect %q: %w", cfg.Name, err)
+		if closeTransport != nil {
+			closeTransport()
+		}
+		return nil, nil, xerrors.Errorf("connect %q: %w", cfg.Name, err)
 	}
 
-	return session, nil
+	return session, closeTransport, nil
 }
 
-func (m *Manager) createTransport(ctx context.Context, cfg ServerConfig) (mcp.Transport, error) {
+func (m *Manager) createTransport(ctx context.Context, cfg ServerConfig) (mcp.Transport, func(), error) {
 	switch cfg.Transport {
 	case "stdio":
 		env := m.buildEnv(ctx, cfg.Env)
 		cmd := m.execer.CommandContext(ctx, cfg.Command, cfg.Args...)
 		cmd.Env = env
 		cmd.Dir = m.resolveWorkingDir()
-		return &mcp.CommandTransport{Command: cmd}, nil
+		return &mcp.CommandTransport{Command: cmd}, nil, nil
 	case "http", "":
+		httpClient, closeTransport := httpClientWithHeaders(cfg.Headers)
 		return &mcp.StreamableClientTransport{
 			Endpoint:   cfg.URL,
-			HTTPClient: httpClientWithHeaders(cfg.Headers),
+			HTTPClient: httpClient,
 			// The SDK opens the standalone GET inside Connect on a context
 			// connectTimeout does not cancel, so a server that never answers
 			// it hangs Connect, and every later reload, indefinitely. This
 			// also means server-initiated handlers on the client never fire
 			// over HTTP.
 			DisableStandaloneSSE: true,
-		}, nil
+		}, closeTransport, nil
 	case "sse":
+		httpClient, closeTransport := httpClientWithHeaders(cfg.Headers)
 		return &mcp.SSEClientTransport{
 			Endpoint:   cfg.URL,
-			HTTPClient: httpClientWithHeaders(cfg.Headers),
-		}, nil
+			HTTPClient: httpClient,
+		}, closeTransport, nil
 	default:
-		return nil, xerrors.Errorf("unsupported transport %q", cfg.Transport)
+		return nil, nil, xerrors.Errorf("unsupported transport %q", cfg.Transport)
 	}
 }
 
