@@ -206,6 +206,7 @@ func NewServer(ctx context.Context, logger slog.Logger, prometheusRegistry *prom
 			logger:           logger,
 			x11HandlerErrors: metrics.x11HandlerErrors,
 			fs:               fs,
+			envInfo:          config.EnvInfo,
 			displayOffset:    *config.X11DisplayOffset,
 			maxPort:          *config.X11MaxPort,
 			sessions:         make(map[*x11Session]struct{}),

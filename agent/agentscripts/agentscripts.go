@@ -7,8 +7,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"cdr.dev/slog/v3"
 	"github.com/coder/coder/v2/agent/agentssh"
 	"github.com/coder/coder/v2/agent/proto"
+	"github.com/coder/coder/v2/agent/usershell"
 	"github.com/coder/coder/v2/coderd/database/dbtime"
 	"github.com/coder/coder/v2/codersdk"
 	"github.com/coder/coder/v2/codersdk/agentsdk"
@@ -59,6 +61,7 @@ type Options struct {
 	Logger          slog.Logger
 	SSHServer       *agentssh.Server
 	Filesystem      afero.Fs
+	EnvInfo         usershell.EnvInfoer
 	GetScriptLogger func(logSourceID uuid.UUID) ScriptLogger
 	// Clock drives the periodic "Waiting for dependencies" line for
 	// ordered scripts, so a test can advance it. Script timeouts keep
@@ -70,6 +73,9 @@ type Options struct {
 func New(opts Options) *Runner {
 	if opts.Clock == nil {
 		opts.Clock = quartz.NewReal()
+	}
+	if opts.EnvInfo == nil {
+		opts.EnvInfo = usershell.SystemEnvInfo{}
 	}
 	cronCtx, cronCtxCancel := context.WithCancel(context.Background())
 	return &Runner{
@@ -339,18 +345,13 @@ func (r *Runner) run(ctx context.Context, script codersdk.WorkspaceAgentScript, 
 		logPath = fmt.Sprintf("coder-script-%s.log", script.LogSourceID)
 	}
 	if logPath[0] == '~' {
-		// First we check the environment.
-		homeDir, err := os.UserHomeDir()
+		homeDir, err := r.EnvInfo.HomeDir()
 		if err != nil {
-			u, err := user.Current()
-			if err != nil {
-				return xerrors.Errorf("current user: %w", err)
-			}
-			homeDir = u.HomeDir
+			return xerrors.Errorf("user home dir: %w", err)
 		}
 		logPath = filepath.Join(homeDir, logPath[1:])
 	}
-	logPath = os.ExpandEnv(logPath)
+	logPath = expandEnvFrom(logPath, r.EnvInfo.Environ())
 	if !filepath.IsAbs(logPath) {
 		logPath = filepath.Join(r.LogDir, logPath)
 	}
@@ -391,7 +392,7 @@ func (r *Runner) run(ctx context.Context, script codersdk.WorkspaceAgentScript, 
 		cmdCtx, ctxCancel = context.WithTimeout(ctx, script.Timeout)
 		defer ctxCancel()
 	}
-	cmdPty, err := r.SSHServer.CreateCommand(cmdCtx, script.Script, nil, nil)
+	cmdPty, err := r.SSHServer.CreateCommand(cmdCtx, script.Script, nil, r.EnvInfo)
 	if err != nil {
 		return xerrors.Errorf("%s script: create command: %w", logPath, err)
 	}
@@ -594,4 +595,22 @@ func (r *Runner) isClosed() bool {
 	default:
 		return false
 	}
+}
+
+func expandEnvFrom(s string, environ []string) string {
+	return os.Expand(s, func(key string) string {
+		if key == "" {
+			return ""
+		}
+		for i := len(environ) - 1; i >= 0; i-- {
+			k, v, ok := strings.Cut(environ[i], "=")
+			if !ok || k == "" {
+				continue
+			}
+			if k == key || (runtime.GOOS == "windows" && strings.EqualFold(k, key)) {
+				return v
+			}
+		}
+		return ""
+	})
 }
